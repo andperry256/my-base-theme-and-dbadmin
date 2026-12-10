@@ -102,7 +102,7 @@ if (isset($_POST['submitted'])) {
                     include ("$base_dir/login_header.php");
                 }
                 if ($totp_enabled) {
-                    print("<p>Please enter [username + password] OR authenticator code</p>\n");
+                    print("<p>Please enter [username + password] <strong>OR</strong> authenticator code</p>\n");
                 }
                 ?>
                 <table><tr>

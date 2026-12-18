@@ -23,8 +23,12 @@ function get_url_content($url, $post_data = [], $debug = false): string
     curl_setopt_array($ch, $options);
 
     $content = curl_exec($ch);
-    if (curl_errno($ch)) {
-        $content = 'cURL Error: ' . curl_error($ch);
+    $http_code = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+    if ($http_code != 200) {
+        $content = "ERROR - HTTP code $http_code";
+    }
+    elseif (curl_errno($ch)) {
+        $content = 'ERROR - (cURL) ' . curl_error($ch);
     }
 
     if ($debug) {

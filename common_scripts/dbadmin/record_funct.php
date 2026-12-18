@@ -821,7 +821,7 @@ function save_record($record,$old_record_id,$new_record_id)
                 // is one present.
                 $auto_inc_field_present = true;
             }
-            elseif (empty($field_value)) {
+            elseif (empty(trim($field_value))) {
                 // Field is empty.
                 if (($row['Null'] == 'YES') &&
                     (($row2['widget_type'] == 'date') || ($row2['widget_type'] == 'static-date') ||

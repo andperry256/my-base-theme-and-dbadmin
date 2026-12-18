@@ -2,6 +2,121 @@
 //==============================================================================
 if (!defined('MYSQL_MAINT_FUNCT_DEFINED')):
 //==============================================================================
+
+function escape_mysql_identifier($identifier)
+{
+    return '`' . str_replace('`', '``', (string) $identifier) . '`';
+}
+
+//==============================================================================
+/*
+Function normalize_sql_delimiters
+
+This function strips down an SQL script containing DELIMETER blocks to the
+raw SQL.
+*/
+//==============================================================================
+
+function normalize_sql_delimiters($sql_script)
+{
+    $delimiter = ';';
+    $statements = [];
+    $buffer = '';
+
+    $lines = preg_split("/\r\n|\n|\r/", (string) $sql_script);
+    foreach ($lines as $line) {
+        $trimmed = trim($line);
+
+        if ($trimmed === '' || str_starts_with($trimmed, '--')) {
+            continue;
+        }
+
+        if (preg_match('/^DELIMITER\s+(\S+)\s*$/i', $trimmed, $matches)) {
+            if (trim($buffer) !== '') {
+                $statements[] = trim($buffer) . ';';
+                $buffer = '';
+            }
+            $delimiter = $matches[1];
+            continue;
+        }
+
+        $buffer .= $line . "\n";
+
+        if ($delimiter !== '' && str_ends_with(rtrim($line), $delimiter)) {
+            $stmt = substr(rtrim($buffer), 0, -strlen($delimiter));
+            $stmt = trim($stmt);
+            if ($stmt !== '') {
+                $statements[] = $stmt . ';';
+            }
+            $buffer = '';
+        }
+    }
+
+    if (trim($buffer) !== '') {
+        $statements[] = trim($buffer) . ';';
+    }
+
+    return implode("\n\n", $statements);
+}
+
+//==============================================================================
+/*
+Function load_site_db_context
+
+This function returns the DB name and DB connection, given the site and the ID
+of the database. The following parameters are passed:
+
+$local_site_dir - Site path as defined in the IT services database.
+
+$db_sub_path    - Database sub-path as defined in the IT services database.
+
+$need_its_db    - (default false) - set true if a connection to the IT Services
+                  database is also required.
+
+The required information is returned as an array.
+*/
+//==============================================================================
+
+function load_site_db_context($local_site_dir, $db_sub_path, $need_its_db = false)
+{
+    global $www_root_dir;
+
+    if (!empty($www_root_dir)) {
+        include("$www_root_dir/$local_site_dir/mysql_connect.php");
+    }
+    else {
+        include(__DIR__ . '/../mysql_connect.php');
+    }
+     if (!isset($sub_path_lookup[$db_sub_path])) {
+        return false;
+    }
+
+    // Make the DB connection.
+    $dbid = $sub_path_lookup[$db_sub_path];
+    $db = db_connect($dbid);
+    if (!$db) {
+        return false;
+    }
+
+    // Get the DB name according to whether on local host or online site.
+    $dbname = (!empty($www_root_dir)) ? ($dbinfo[$dbid][0] ?? '') : ($dbinfo[$dbid][1] ?? '');
+    if ($dbname === '') {
+        return false;
+    }
+
+    // Return the information as an array.
+    $context = [
+        'db'     => $db,
+        'dbname' => $dbname,
+        'db_its' => null,
+    ];
+    if ($need_its_db) {
+        $context['db_its'] = itservices_db_connect();
+    }
+    return $context;
+}
+
+//==============================================================================
 /*
 Function generate_table_dump
 
@@ -25,64 +140,71 @@ Return - Table dump SQL script.
 */
 //==============================================================================
 
-function generate_table_dump($db,$table,$options=[])
+function generate_table_dump($db, $table, $options = [])
 {
-    $sql_script = "";
-    $batch_size = $options['batch_size'] ?? 200;
+    $sql_script = '';
+    $batch_size = max(1, (int) ($options['batch_size'] ?? 200));
+    $safe_table = escape_mysql_identifier($table);
 
-    // Retrieve the table creation structure.
     try {
-        $result = mysqli_query($db, "SHOW CREATE TABLE `$table`");
+        $result = mysqli_query($db, "SHOW CREATE TABLE {$safe_table}");
     }
     catch (Exception $e) {
-        if (empty($result)) {
-            return false;
-        }
+        return false;
     }
+
+    if (!$result) {
+        return false;
+    }
+
     $row = mysqli_fetch_row($result);
+    mysqli_free_result($result);
+
+    if (empty($row[1])) {
+        return false;
+    }
 
     // Add DROP TABLE and CREATE TABLE statements.
-    $sql_script .= "DROP TABLE IF EXISTS `$table`;\n";
-    $sql_script .= $row[1].";\n\n";
-    mysqli_free_result($result);
+    $sql_script .= "DROP TABLE IF EXISTS {$safe_table};\n";
+    $sql_script .= $row[1] . ";\n\n";
+
     if (!empty($options['struct_only'])) {
         return $sql_script;
     }
 
     // Retrieve all rows from the table.
-    $result = mysqli_query($db, "SELECT * FROM `$table`");
+    $result = mysqli_query($db, "SELECT * FROM {$safe_table}");
     if (!$result) {
-        return $sql_script;
+        return false;
     }
 
     // Loop through rows and construct INSERT statements.
     $num_fields = mysqli_num_fields($result);
+    $rows = [];
+
     while ($row = mysqli_fetch_row($result)) {
-        $row_string = "(";
+        $row_values = [];
         for ($i = 0; $i < $num_fields; $i++) {
-            if (!isset($row[$i])) {$row_string .= "NULL";
+            if ($row[$i] === null) {
+                $row_values[] = 'NULL';
             }
             else {
-                $escaped_value = mysqli_real_escape_string($db, $row[$i]);
-                $row_string .= "'" . $escaped_value . "'";
-            }
-
-            if ($i < ($num_fields - 1)) {$row_string .= ", ";
+                $escaped_value = mysqli_real_escape_string($db, (string) $row[$i]);
+                $row_values[] = "'" . $escaped_value . "'";
             }
         }
-        $row_string .= ")";
-        $rows[] =$row_string;
+        $rows[] = '(' . implode(', ', $row_values) . ')';
 
         // End of batch reached - output INSERT statement.
         if (count($rows) >= $batch_size) {
-            $sql_script .= "INSERT INTO `$table` VALUES \n" . implode(", \n", $rows) . ";\n";
-            $rows = []; // Clear the batch array
+            $sql_script .= "INSERT INTO {$safe_table} VALUES \n" . implode(", \n", $rows) . ";\n";
+            $rows = [];
         }
     }
 
     // Output INSERT statement for any residual rows.
     if (!empty($rows)) {
-        $sql_script .= "INSERT INTO `$table` VALUES \n" . implode(", \n", $rows) . ";\n";
+        $sql_script .= "INSERT INTO {$safe_table} VALUES \n" . implode(", \n", $rows) . ";\n";
     }
 
     mysqli_free_result($result);
@@ -90,12 +212,31 @@ function generate_table_dump($db,$table,$options=[])
 }
 
 //==============================================================================
+
+function save_local_sql_dump($dbname, $filename, $sql_script)
+{
+    global $site_mysql_backup_dir;
+
+    include(__DIR__ . '/common_pathdefs.php');
+
+    if (empty($site_mysql_backup_dir)) {
+        return false;
+    }
+
+    $target_dir = $site_mysql_backup_dir . '/' . basename((string) $dbname);
+    if (!is_dir($target_dir) && !mkdir($target_dir, 0775, true)) {
+        return false;
+    }
+
+    return (file_put_contents($target_dir . '/' . $filename, $sql_script) !== false);
+}
+
+//==============================================================================
 /*
 Function dump_database
 
 This function is called to back up a given database, given the site and the
-database sub-path. The following parameters
-are passed:
+database sub-path. The following parameters are passed:
 
 $local_site_dir - Site path as defined in the IT services database.
 
@@ -111,53 +252,67 @@ Return - Database dump SQL script.
 */
 //==============================================================================
 
-function dump_database($local_site_dir,$db_sub_path,$options=[])
+function dump_database($local_site_dir, $db_sub_path, $options = [])
 {
-    global $www_root_dir;
-    if (!empty($www_root_dir)) {
-        include("$www_root_dir/$local_site_dir/mysql_connect.php");
+    $context = load_site_db_context($local_site_dir, $db_sub_path, true);
+    if (!$context) {
+        return false;
     }
-    else {
-        include(__DIR__.'/../mysql_connect.php');
-    }
-    $dbid = $sub_path_lookup[$db_sub_path];
-    $db = db_connect($dbid);
-    $db_its = itservices_db_connect();
-    $dbname = (!empty($www_root_dir)) ? $dbinfo[$dbid][0] : $dbinfo[$dbid][1];
+
+    $db = $context['db'];
+    $db_its = $context['db_its'];
+    $dbname = $context['dbname'];
+    $safe_dbname = escape_mysql_identifier($dbname);
+    $table_col = 'Tables_in_' . $dbname;
     $sql_script = '';
 
     // Compile list of nosync tables.
     $nosync_tables = [];
-    if (empty($options['full'])) {
+    if (empty($options['full']) && $db_its) {
         $where_clause = 'site_path=? AND sub_path=?';
-        $where_values = ['s',$local_site_dir,'s',$db_sub_path];
+        $where_values = ['s', $local_site_dir, 's', $db_sub_path];
         $add_clause = 'ORDER BY table_name ASC';
-        $query_result = mysqli_select_query($db_its,'nosync_tables','*',$where_clause,$where_values,$add_clause);
-        while ($row = mysqli_fetch_assoc($query_result)) {
-            $nosync_tables[] = $row['table_name'];
+        $query_result = mysqli_select_query($db_its, 'nosync_tables', '*', $where_clause, $where_values, $add_clause);
+        if ($query_result) {
+            while ($row = mysqli_fetch_assoc($query_result)) {
+                $nosync_tables[] = $row['table_name'];
+            }
         }
     }
 
     // Set up main query and add any exclusions for nosync tables.
-    $query = "SHOW FULL TABLES FROM `$dbname` WHERE Table_Type='BASE TABLE'";
-    foreach ($nosync_tables as $table) {
-        $query .= " AND `Tables_in_{$dbname}` <> '$table'";
+    $table_col_raw = 'Tables_in_' . $dbname;
+    $table_col_sql = escape_mysql_identifier($table_col_raw);
+    $query = "SHOW FULL TABLES FROM {$safe_dbname} WHERE Table_Type='BASE TABLE'";
+    foreach ($nosync_tables as $excluded_table) {
+        $escaped_excluded = mysqli_real_escape_string($db, (string) $excluded_table);
+        $query .= " AND {$table_col_sql} <> '{$escaped_excluded}'";
     }
 
     // Loop through tables to be backed up, creating the SQL dump.
-    $query_result = mysqli_query($db,$query);
-    while ($row = mysqli_fetch_assoc($query_result)) {
-        $sql_script .= generate_table_dump($db,$row["Tables_in_{$dbname}"])."\n";
+    $query_result = mysqli_query($db, $query);
+    if (!$query_result) {
+        return false;
     }
+
+    while ($row = mysqli_fetch_assoc($query_result)) {
+        if (!isset($row[$table_col_raw])) {
+            continue;
+        }
+        $table_dump = generate_table_dump($db, $row[$table_col_raw]);
+        if ($table_dump === false) {
+            mysqli_free_result($query_result);
+            return false;
+        }
+        $sql_script .= $table_dump . "\n";
+    }
+    mysqli_free_result($query_result);
 
     // Save local copy of dump if required
     if (!empty($options['save_local'])) {
-        include(__DIR__.'/common_pathdefs.php');
-        if (!is_dir("$site_mysql_backup_dir/$dbname")) {
-            mkdir("$site_mysql_backup_dir/$dbname,0775");
-        }
-        file_put_contents("$site_mysql_backup_dir/$dbname/db1.sql",$sql_script);
+        save_local_sql_dump($dbname, 'db1.sql', $sql_script);
     }
+
     return $sql_script;
 }
 
@@ -185,30 +340,27 @@ Return - Table dump SQL script.
 */
 //==============================================================================
 
-function dump_db_table($local_site_dir,$db_sub_path,$table,$options=[])
+function dump_db_table($local_site_dir, $db_sub_path, $table, $options = [])
 {
-    global $www_root_dir;
-    if (!empty($www_root_dir)) {
-        include("$www_root_dir/$local_site_dir/mysql_connect.php");
+    $context = load_site_db_context($local_site_dir, $db_sub_path, false);
+    if (!$context) {
+        return false;
     }
-    else {
-        include(__DIR__.'/../mysql_connect.php');
-    }
-    $dbid = $sub_path_lookup[$db_sub_path];
-    $db = db_connect($dbid);
-    $dbname = (!empty($www_root_dir)) ? $dbinfo[$dbid][0] : $dbinfo[$dbid][1];
+
+    $db = $context['db'];
+    $dbname = $context['dbname'];
 
     // Generate dump
-    $sql_script = generate_table_dump($db,$table,$options);
+    $sql_script = generate_table_dump($db, $table, $options);
+    if ($sql_script === false) {
+        return false;
+    }
 
     // Save local copy of dump if required
     if (!empty($options['save_local'])) {
-        include(__DIR__.'/common_pathdefs.php');
-        if (!is_dir("$site_mysql_backup_dir/$dbname")) {
-            mkdir("$site_mysql_backup_dir/$dbname,0775");
-        }
-        file_put_contents("$site_mysql_backup_dir/$dbname/table_{$table}.sql",$sql_script);
+        save_local_sql_dump($dbname, "table_{$table}.sql", $sql_script);
     }
+
     return $sql_script;
 }
 
@@ -227,26 +379,32 @@ $sql_script - String containing the SQL script.
 */
 //==============================================================================
 
-function import_db_dump($db,$sql_script)
+function import_db_dump($db, $sql_script)
 {
-    if (mysqli_multi_query($db,$sql_script)) {
-        do {
-            if ($result = mysqli_store_result($db)) {
-                mysqli_free_result($result);
-            }
-            if (!mysqli_more_results($db)) {
-                break;
-            }
-            if (!mysqli_next_result($db)) {
-                return false;
-            }
-        }
-        while (true);
-        return true;
-    }
-    else {
+    $sql_script = normalize_sql_delimiters($sql_script);
+    if (!mysqli_multi_query($db, $sql_script)) {
+        error_log('import_db_dump initial query failed: ' . mysqli_error($db));
         return false;
     }
+
+    do {
+        if ($result = mysqli_store_result($db)) {
+            mysqli_free_result($result);
+        }
+        if (mysqli_errno($db)) {
+            error_log('import_db_dump statement error: ' . mysqli_error($db));
+            return false;
+        }
+        if (!mysqli_more_results($db)) {
+            break;
+        }
+        if (!mysqli_next_result($db)) {
+            error_log('import_db_dump next_result error: ' . mysqli_error($db));
+            return false;
+        }
+    } while (true);
+
+    return true;
 }
 
 //==============================================================================
@@ -264,21 +422,14 @@ $sql_script     - String containing the SQL script.
 */
 //==============================================================================
 
-function update_database($local_site_dir,$db_sub_path,$sql_script)
+function update_database($local_site_dir, $db_sub_path, $sql_script)
 {
-    global $www_root_dir;
-    if (!empty($www_root_dir)) {
-        include("$www_root_dir/$local_site_dir/mysql_connect.php");
+    $context = load_site_db_context($local_site_dir, $db_sub_path, false);
+    if (!$context) {
+        return false;
     }
-    else {
-        include(__DIR__.'/../mysql_connect.php');
-    }
-    $dbid = $sub_path_lookup[$db_sub_path];
-    $db = db_connect($dbid);
-    $dbname = (!empty($www_root_dir)) ? $dbinfo[$dbid][0] : $dbinfo[$dbid][1];
 
-    // Run the dump import
-    return (import_db_dump($db,$sql_script));
+    return import_db_dump($context['db'], $sql_script);
 }
 
 //==============================================================================
@@ -289,48 +440,103 @@ This function loads the data from a CSV file into a given DB table.
 */
 //==============================================================================
 
-function import_table_from_csv($db,$table,$input_file,$reset_table=false)
+function import_table_from_csv($db, $table, $input_file, $reset_table = false, $batch_size = 200)
 {
     global $eol;
 
-    // Re-create empty table if option is set.
+    $safe_table = escape_mysql_identifier($table);
+    $batch_size = max(1, (int) $batch_size);
+
     if ($reset_table) {
         try {
-            $query_result = mysqli_query($db, "SHOW CREATE TABLE `$table`");
+            $query_result = mysqli_query($db, "SHOW CREATE TABLE {$safe_table}");
         }
         catch (Exception $e) {
-            if (empty($query_result)) {
-                return false;
+            error_log('import_table_from_csv SHOW CREATE TABLE failed: ' . $e->getMessage());
+            return false;
+        }
+
+        if (!$query_result) {
+            error_log('import_table_from_csv SHOW CREATE TABLE error: ' . mysqli_error($db));
+            return false;
+        }
+
+        $row = mysqli_fetch_row($query_result);
+        mysqli_free_result($query_result);
+
+        if (empty($row[1])) {
+            return false;
+        }
+
+        if (!mysqli_query($db, "DROP TABLE IF EXISTS {$safe_table}")) {
+            error_log('import_table_from_csv DROP TABLE error: ' . mysqli_error($db));
+            return false;
+        }
+
+        if (!mysqli_query($db, $row[1])) {
+            error_log('import_table_from_csv CREATE TABLE error: ' . mysqli_error($db));
+            return false;
+        }
+    }
+
+    $ifp = fopen($input_file, 'r');
+    if (!$ifp) {
+        error_log("import_table_from_csv unable to open file: {$input_file}");
+        return false;
+    }
+
+    $headers = fgetcsv($ifp);
+    if (!$headers || empty($headers)) {
+        fclose($ifp);
+        return false;
+    }
+
+    $field_list = implode(', ', array_map('escape_mysql_identifier', array_map('trim', $headers)));
+    $expected_cols = count($headers);
+    $rows = [];
+    $ok = true;
+
+    while (($values = fgetcsv($ifp)) !== false) {
+        if (count($values) !== $expected_cols) {
+            $ok = false;
+            if (isset($eol)) {
+                print("Column count mismatch importing into {$table}{$eol}");
+            }
+            continue;
+        }
+
+        $escaped_vals = [];
+        foreach ($values as $value) {
+            $escaped_vals[] = "'" . mysqli_real_escape_string($db, (string) $value) . "'";
+        }
+        $rows[] = '(' . implode(', ', $escaped_vals) . ')';
+
+        if (count($rows) >= $batch_size) {
+            $sql = "INSERT INTO {$safe_table} ({$field_list}) VALUES \n" . implode(", \n", $rows);
+            if (!mysqli_query($db, $sql)) {
+                $ok = false;
+                error_log('import_table_from_csv INSERT error: ' . mysqli_error($db));
+                if (isset($eol)) {
+                    print("Unable to insert batch into {$table}{$eol}");
+                }
+            }
+            $rows = [];
+        }
+    }
+
+    if (!empty($rows)) {
+        $sql = "INSERT INTO {$safe_table} ({$field_list}) VALUES \n" . implode(", \n", $rows);
+        if (!mysqli_query($db, $sql)) {
+            $ok = false;
+            error_log('import_table_from_csv final INSERT error: ' . mysqli_error($db));
+            if (isset($eol)) {
+                print("Unable to insert final batch into {$table}{$eol}");
             }
         }
-        $row = mysqli_fetch_row($query_result);
-        mysqli_query($db,"DROP TABLE IF EXISTS `$table`");
-        mysqli_query($db,$row[1]);
     }
 
-    // Load file and get field list from first line.
-    $csv_content = file($input_file);
-    $field_list = trim($csv_content[0],',');
-    unset($csv_content[0]);
-    $sql_script = '';
-
-    // Loop through records.
-    foreach($csv_content as $line) {
-        $values =  str_getcsv($line);
-        $value_list = '';
-
-        // Loop through field values.
-        foreach ($values as $value) {
-            $value_list .= "'" . mysqli_real_escape_string($db,$value) . "',";
-        }
-        $value_list = rtrim($value_list,',');
-
-        // Run the INSERT query.
-        $query_result = mysqli_query($db,"INSERT INTO `$table` ($field_list) VALUES ($value_list)");
-        if ((!$query_result) && (isset($eol))) {
-            print("Unable to insert record ($value_list)$eol");
-        }
-    }
+    fclose($ifp);
+    return $ok;
 }
 
 //==============================================================================
@@ -341,24 +547,35 @@ This function dumps the data from a given DB table into a CSV file.
 */
 //==============================================================================
 
-function export_table_to_csv($db, $table, $output_file, $where_clause='')
+function export_table_to_csv($db, $table, $output_file, $where_clause = '')
 {
-    $output_csv_content = '';
-    $query_result = mysqli_select_query($db,$table,'*',$where_clause,[],'');
-    $ofp = fopen($output_file, 'w');
+    $query_result = mysqli_select_query($db, $table, '*', $where_clause, [], '');
+    if (!$query_result) {
+        error_log("export_table_to_csv query failed for table {$table}");
+        return false;
+    }
 
-    // Generate field list as first row.
+    $ofp = fopen($output_file, 'w');
+    if (!$ofp) {
+        mysqli_free_result($query_result);
+        error_log("export_table_to_csv unable to open output file: {$output_file}");
+        return false;
+    }
+
     $field_info = mysqli_fetch_fields($query_result);
-    foreach ($field_info as$field) {
+    $headers = [];
+    foreach ($field_info as $field) {
         $headers[] = $field->name;
     }
-    fputcsv($ofp,$headers);
+    fputcsv($ofp, $headers);
 
-    // Loop through records.
     while ($row = mysqli_fetch_assoc($query_result)) {
-        fputcsv($ofp,$row);
+        fputcsv($ofp, $row);
     }
+
     fclose($ofp);
+    mysqli_free_result($query_result);
+    return true;
 }
 
 //==============================================================================
@@ -378,39 +595,85 @@ $select_query - Leave blank to copy whole table. Otherwise set to a select query
 */
 //==============================================================================
 
-function transfer_mysql_table_data($db1,$db2,$table,$select_query='')
+function transfer_mysql_table_data($db1, $db2, $table, $select_query = '', $batch_size = 200)
 {
-    // Re-initialise table in destination DB.
-    mysqli_query($db2,"DROP TABLE IF EXISTS `$table`");
-    $query_result = mysqli_query($db1, "SHOW CREATE TABLE `$table`");
-    $row = mysqli_fetch_row($query_result);
-    $query = rtrim($row[1],';');
-    mysqli_query($db2,$query);
+    $safe_table = escape_mysql_identifier($table);
+    $batch_size = max(1, (int) $batch_size);
 
-    // Loop through records in source DB.
-    if (empty($select_query)) {
-        $select_query = "SELECT * FROM `$table`";
+    if (!mysqli_query($db2, "DROP TABLE IF EXISTS {$safe_table}")) {
+        error_log('transfer_mysql_table_data DROP TABLE error: ' . mysqli_error($db2));
+        return false;
     }
-    $query_result = mysqli_query($db1,$select_query);
-    while ($row = mysqli_fetch_assoc($query_result)) {
 
-        // Build and run INSERT query.
-        $field_list = '';
-        $value_list = '';
-        foreach ($row as $field_name => $value) {
-            $field_list .= "$field_name,";
+    $create_result = mysqli_query($db1, "SHOW CREATE TABLE {$safe_table}");
+    if (!$create_result) {
+        error_log('transfer_mysql_table_data SHOW CREATE TABLE error: ' . mysqli_error($db1));
+        return false;
+    }
+
+    $create_row = mysqli_fetch_row($create_result);
+    mysqli_free_result($create_result);
+
+    if (empty($create_row[1])) {
+        return false;
+    }
+
+    $create_sql = rtrim($create_row[1], ';');
+    if (!mysqli_query($db2, $create_sql)) {
+        error_log('transfer_mysql_table_data CREATE TABLE error: ' . mysqli_error($db2));
+        return false;
+    }
+
+    if (empty($select_query)) {
+        $select_query = "SELECT * FROM {$safe_table}";
+    }
+
+    $select_result = mysqli_query($db1, $select_query);
+    if (!$select_result) {
+        error_log('transfer_mysql_table_data SELECT error: ' . mysqli_error($db1));
+        return false;
+    }
+
+    $field_list = '';
+    $rows = [];
+    $ok = true;
+
+    while ($row = mysqli_fetch_assoc($select_result)) {
+        if ($field_list === '') {
+            $field_list = implode(', ', array_map('escape_mysql_identifier', array_keys($row)));
+        }
+
+        $value_list = [];
+        foreach ($row as $value) {
             if ($value === null) {
-                $value_list .= 'NULL,';
+                $value_list[] = 'NULL';
             }
             else {
-                $value_list .= "'" . mysqli_real_escape_string($db1,$value) . "',";
+                $value_list[] = "'" . mysqli_real_escape_string($db2, (string) $value) . "'";
             }
         }
-        $field_list = rtrim($field_list,',');
-        $value_list = rtrim($value_list,',');
-        $insert_query = "INSERT INTO {$table} ({$field_list}) VALUES ({$value_list})";
-        mysqli_query($db2,$insert_query);
+        $rows[] = '(' . implode(', ', $value_list) . ')';
+
+        if (count($rows) >= $batch_size) {
+            $insert_query = "INSERT INTO {$safe_table} ({$field_list}) VALUES \n" . implode(", \n", $rows);
+            if (!mysqli_query($db2, $insert_query)) {
+                $ok = false;
+                error_log('transfer_mysql_table_data INSERT error: ' . mysqli_error($db2));
+            }
+            $rows = [];
+        }
     }
+
+    if (!empty($rows)) {
+        $insert_query = "INSERT INTO {$safe_table} ({$field_list}) VALUES \n" . implode(", \n", $rows);
+        if (!mysqli_query($db2, $insert_query)) {
+            $ok = false;
+            error_log('transfer_mysql_table_data final INSERT error: ' . mysqli_error($db2));
+        }
+    }
+
+    mysqli_free_result($select_result);
+    return $ok;
 }
 
 //==============================================================================
